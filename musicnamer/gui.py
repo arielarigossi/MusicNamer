@@ -1,325 +1,36 @@
 import os
-import re
 import sys
-from typing import List, Tuple, Dict, Any, Optional
+from typing import Any, Dict, List, Tuple
 
 import acoustid
 import musicbrainzngs
-from PyQt5.QtCore import Qt, QSize, QSettings, QThread, pyqtSignal
+from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtWidgets import (
     QApplication,
-    QMainWindow,
-    QVBoxLayout,
-    QWidget,
-    QPushButton,
-    QFileDialog,
     QCheckBox,
-    QTableWidget,
-    QTableWidgetItem,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
-    QHBoxLayout,
-    QMessageBox,
-    QTextEdit,
-    QGroupBox,
-    QProgressBar,
     QLineEdit,
-    QFormLayout,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
     QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
 )
-from tinytag import TinyTag
-from guessit import guessit
 
-# --- Default Configuration ---
-DEFAULT_APP_NAME = "MusicNamer"
-DEFAULT_APP_VERSION = "2.2"
-DEFAULT_CONTACT_EMAIL = "your_email@example.com"
+from . import __app_name__, __version__
+from .helpers import clean_filename, title_case
+from .workers import MetadataWorker, RenameWorker, ScanWorker
 
 
-# --- Backend Fingerprinter ---
-class Fingerprinter:
-    @staticmethod
-    def query_musicbrainz_fuzzy(file_path: str) -> Optional[Tuple[str, str]]:
-        try:
-            tag = TinyTag.get(file_path)
-            if not (tag and (tag.title or tag.artist)):
-                return None
-            search_kwargs = {}
-            if tag.artist:
-                search_kwargs["artist"] = tag.artist
-            if tag.title:
-                search_kwargs["recording"] = tag.title
-            result = musicbrainzngs.search_recordings(limit=5, **search_kwargs)
-            recordings = result.get("recording-list", [])
-            best = max(
-                recordings, key=lambda r: int(r.get("ext:score", 0)), default=None
-            )
-            if best and int(best.get("ext:score", 0)) > 85:
-                title = best.get("title")
-                artist = "".join(
-                    c.get("name", "") + c.get("joinphrase", "")
-                    for c in best.get("artist-credit", [])
-                ).strip()
-                if artist and title:
-                    return artist, title
-        except Exception as e:
-            print(f"MusicBrainz fuzzy search error: {e}")
-        return None
-
-
-# --- Helpers ---
-def is_audio_file(name: str) -> bool:
-    return name.lower().endswith(
-        (".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".wma")
-    )
-
-
-def clean_filename(text: Optional[str]) -> str:
-    if text is None:
-        return ""
-    return re.sub(r'[\\/*?:"<>|]', "", text).strip()
-
-
-def title_case(text: str) -> str:
-    if not text:
-        return text
-    base, ext = os.path.splitext(text)
-    parts = base.split(" - ", 1)
-    if len(parts) == 2:
-        return f"{parts[0].title()} - {parts[1].title()}{ext}"
-    return f"{base.title()}{ext}"
-
-
-# --- Workers ---
-class ScanWorker(QThread):
-    file_found = pyqtSignal(str)
-    progress_updated = pyqtSignal(int)
-    finished = pyqtSignal(int)
-    log = pyqtSignal(str)
-
-    def __init__(self, folder: str, include_sub: bool):
-        super().__init__()
-        self.folder = folder
-        self.include_sub = include_sub
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
-
-    def run(self):
-        self.log.emit("Starting file scan...")
-        files = []
-        try:
-            if self.include_sub:
-                for root, _, fs in os.walk(self.folder):
-                    if self._stop:
-                        break
-                    for f in fs:
-                        if is_audio_file(f):
-                            files.append(os.path.join(root, f))
-            else:
-                for f in os.listdir(self.folder):
-                    if self._stop:
-                        break
-                    p = os.path.join(self.folder, f)
-                    if os.path.isfile(p) and is_audio_file(f):
-                        files.append(p)
-        except Exception as e:
-            self.log.emit(f"Error scanning: {e}")
-
-        total = len(files)
-        self.log.emit(f"Found {total} audio files.")
-        for i, path in enumerate(files):
-            if self._stop:
-                break
-            self.file_found.emit(path)
-            self.progress_updated.emit(int((i + 1) / total * 100))
-        self.finished.emit(total)
-        if not self._stop:
-            self.log.emit("Scan finished.")
-
-
-class MetadataWorker(QThread):
-    row_done = pyqtSignal(int, str, str, str)
-    progress_updated = pyqtSignal(int)
-    log = pyqtSignal(str)
-    finished = pyqtSignal()
-
-    def __init__(
-        self,
-        files: List[Tuple[int, str]],
-        api_settings: Dict[str, Any],
-        title_style: bool,
-    ):
-        super().__init__()
-        self.files_to_process = files
-        self.api_settings = api_settings
-        self.title_style = title_style
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
-
-    def _get_metadata_for_file(self, path: str) -> Tuple[str, str]:
-        filename = os.path.basename(path)
-
-        # 1) AcoustID Fingerprinting
-        if self.api_settings.get("enable_acoustid") and self.api_settings.get(
-            "acoustid_key"
-        ):
-            try:
-                self.log.emit("-> Trying AcoustID...")
-                tag = TinyTag.get(path)
-                duration = tag.duration
-                if not duration:
-                    self.log.emit(f"   ✗ No duration for {filename}")
-                else:
-                    results = acoustid.lookup(
-                        self.api_settings["acoustid_key"],
-                        path,
-                        int(duration),
-                        meta="recordings artists",
-                    )
-                    status = results.get("status")
-                    if status == "ok" and results.get("results"):
-                        top = results["results"][0]
-                        score = top.get("score", 0)
-                        if score > 0.6 and top.get("recordings"):
-                            rec = top["recordings"][0]
-                            title = rec.get("title")
-                            artist = " & ".join(
-                                a.get("name", "") for a in rec.get("artists", [])
-                            )
-                            if artist and title:
-                                self.log.emit(
-                                    f"   ✓ AcoustID (score {score:.2f}) → {artist} – {title}"
-                                )
-                                return artist, title
-                        self.log.emit(
-                            f"   ✗ AcoustID no good match (score {score:.2f})"
-                        )
-                    else:
-                        error_msg = results.get("error", {}).get(
-                            "message", "Unknown error"
-                        )
-                        self.log.emit(
-                            f"   ✗ AcoustID status={status} (Error: {error_msg})"
-                        )
-            except acoustid.NoBackendError:
-                self.log.emit("   ✗ AcoustID Error: fpcalc not found.")
-            except Exception as e:
-                self.log.emit(f"   ✗ AcoustID Exception: {e}")
-
-        # 2) MusicBrainz Fuzzy Search
-        if self.api_settings.get("enable_musicbrainz"):
-            try:
-                self.log.emit("-> Trying MusicBrainz fuzzy search...")
-                mb = Fingerprinter.query_musicbrainz_fuzzy(path)
-                if mb:
-                    self.log.emit(f"   ✓ MusicBrainz → {mb[0]} – {mb[1]}")
-                    return mb
-                else:
-                    self.log.emit("   ✗ MusicBrainz gave no match.")
-            except Exception as e:
-                self.log.emit(f"   ✗ MusicBrainz Exception: {e}")
-
-        # 3) Local File Tags
-        try:
-            self.log.emit("-> Trying embedded tags...")
-            tag = TinyTag.get(path)
-            if tag and tag.artist and tag.title:
-                self.log.emit(f"   ✓ Embedded tags → {tag.artist} – {tag.title}")
-                return tag.artist, tag.title
-            self.log.emit("   ✗ No embedded tags.")
-        except Exception as e:
-            self.log.emit(f"   ✗ Tag-read Exception: {e}")
-
-        # 4) Filename Guessing
-        try:
-            self.log.emit("-> Trying filename guess...")
-            base = os.path.splitext(filename)[0]
-            guess = guessit(base)
-            artist = guess.get("artist") or (guess.get("artists") or [None])[0]
-            title = guess.get("title")
-            if artist and title:
-                self.log.emit(f"   ✓ guessit → {artist} – {title}")
-                return artist, title
-            self.log.emit("   ✗ guessit failed.")
-        except Exception as e:
-            self.log.emit(f"   ✗ guessit Exception: {e}")
-
-        # 5) Fallback
-        self.log.emit(
-            f"   ✓ Fallback → Unknown Artist – {os.path.splitext(filename)[0]}"
-        )
-        return "Unknown Artist", os.path.splitext(filename)[0]
-
-    def run(self):
-        self.log.emit("Starting metadata lookup...")
-        total = len(self.files_to_process)
-        for i, (row_idx, path) in enumerate(self.files_to_process):
-            if self._stop:
-                break
-            self.log.emit(f"Processing ({i + 1}/{total}): {os.path.basename(path)}")
-            artist, title = self._get_metadata_for_file(path)
-            clean_artist = clean_filename(artist)
-            clean_title = clean_filename(title)
-            ext = os.path.splitext(path)[1]
-            proposed_name = f"{clean_artist} - {clean_title}{ext}"
-            if self.title_style:
-                proposed_name = title_case(proposed_name)
-            self.row_done.emit(row_idx, clean_artist, clean_title, proposed_name)
-            self.progress_updated.emit(int((i + 1) / total * 100))
-        self.finished.emit()
-        if not self._stop:
-            self.log.emit("Metadata lookup finished.")
-
-
-class RenameWorker(QThread):
-    file_renamed = pyqtSignal(int, str)
-    progress_updated = pyqtSignal(int)
-    log = pyqtSignal(str)
-    finished = pyqtSignal(int)
-
-    def __init__(self, files_to_rename: List[Tuple[int, str, str]]):
-        super().__init__()
-        self.files_to_rename = files_to_rename
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
-
-    def run(self):
-        self.log.emit(f"Starting rename of {len(self.files_to_rename)} files...")
-        total = len(self.files_to_rename)
-        renamed_count = 0
-        for i, (row, current_path, new_name) in enumerate(self.files_to_rename):
-            if self._stop:
-                break
-            dir_path = os.path.dirname(current_path)
-            new_path = os.path.join(dir_path, new_name)
-            if current_path == new_path:
-                self.log.emit(f"Skipped row {row + 1}: name unchanged.")
-            else:
-                try:
-                    if os.path.exists(new_path):
-                        self.log.emit(f"Target exists, skipping: {new_name}")
-                    else:
-                        os.rename(current_path, new_path)
-                        self.log.emit(
-                            f"Renamed: {os.path.basename(current_path)} → {new_name}"
-                        )
-                        self.file_renamed.emit(row, new_path)
-                        renamed_count += 1
-                except Exception as e:
-                    self.log.emit(f"Error renaming {current_path}: {e}")
-            self.progress_updated.emit(int((i + 1) / total * 100))
-        self.finished.emit(renamed_count)
-        if not self._stop:
-            self.log.emit("Rename finished.")
-
-
-# --- GUI ---
 class EditableTableWidget(QTableWidget):
     def __init__(self, parent: "AudioRenamerGUI"):
         super().__init__(parent)
@@ -346,13 +57,12 @@ class AudioRenamerGUI(QMainWindow):
         self.load_settings()
 
     def init_ui(self):
-        self.setWindowTitle(f"{DEFAULT_APP_NAME} v{DEFAULT_APP_VERSION}")
+        self.setWindowTitle(f"{__app_name__} v{__version__}")
         self.setMinimumSize(QSize(1200, 800))
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
 
-        # Folder selection
         top = QHBoxLayout()
         self.folder_label = QLabel("No folder selected.")
         self.browse_btn = QPushButton("Browse Folder...")
@@ -361,13 +71,11 @@ class AudioRenamerGUI(QMainWindow):
         top.addWidget(self.browse_btn)
         main_layout.addLayout(top)
 
-        # Settings
         settings = QHBoxLayout()
-        # API group
+
         self.api_group = QGroupBox("API Credentials")
         api_form = QFormLayout(self.api_group)
 
-        # --- ENHANCEMENT: AcoustID Test Button ---
         self.acoustid_api_input = QLineEdit()
         self.test_acoustid_btn = QPushButton("Test Key")
         self.test_acoustid_btn.clicked.connect(self.test_acoustid_api)
@@ -375,7 +83,6 @@ class AudioRenamerGUI(QMainWindow):
         acoustid_layout.addWidget(self.acoustid_api_input)
         acoustid_layout.addWidget(self.test_acoustid_btn)
         api_form.addRow("AcoustID Key:", acoustid_layout)
-        # --- END ENHANCEMENT ---
 
         api_form.addRow(QLabel("<b>MusicBrainz API (Required)</b>"))
         self.mb_app_name_input = QLineEdit()
@@ -386,7 +93,6 @@ class AudioRenamerGUI(QMainWindow):
         api_form.addRow("Your Contact Email:", self.mb_contact_email_input)
         settings.addWidget(self.api_group, 1)
 
-        # Options group
         self.options_group = QGroupBox("Processing Options")
         opts = QVBoxLayout(self.options_group)
         self.enable_acoustid_checkbox = QCheckBox("Use AcoustID (Fingerprinting)")
@@ -403,7 +109,6 @@ class AudioRenamerGUI(QMainWindow):
         settings.addWidget(self.options_group, 1)
         main_layout.addLayout(settings)
 
-        # Action buttons
         actions = QHBoxLayout()
         self.scan_btn = QPushButton("1. Scan Files")
         self.scan_btn.clicked.connect(self.start_scan)
@@ -420,7 +125,6 @@ class AudioRenamerGUI(QMainWindow):
         actions.addWidget(self.stop_btn)
         main_layout.addLayout(actions)
 
-        # Table controls
         tbl_ctrl = QHBoxLayout()
         self.select_all_btn = QPushButton("Select All")
         self.deselect_all_btn = QPushButton("Deselect All")
@@ -431,7 +135,6 @@ class AudioRenamerGUI(QMainWindow):
         tbl_ctrl.addStretch()
         main_layout.addLayout(tbl_ctrl)
 
-        # Table
         self.table = EditableTableWidget(self)
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels(
@@ -447,8 +150,9 @@ class AudioRenamerGUI(QMainWindow):
         self.table.setColumnWidth(3, 200)
         main_layout.addWidget(self.table)
 
-        # Log & progress
         bottom = QHBoxLayout()
+        self.log_output = QWidget()
+        from PyQt5.QtWidgets import QTextEdit
         self.log_output = QTextEdit()
         self.log_output.setReadOnly(True)
         self.log_output.setFixedHeight(120)
@@ -457,18 +161,11 @@ class AudioRenamerGUI(QMainWindow):
         bottom.addWidget(self.progress_bar, 1)
         main_layout.addLayout(bottom)
 
-        # Status bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.toggle_controls(True)
 
-    # --- ENHANCEMENT: Method to test AcoustID API ---
     def test_acoustid_api(self):
-        """
-        Tests the AcoustID API key by sending a dummy request.
-        A valid key will return an 'invalid fingerprint' error, which we
-        interpret as a success for the key's validity.
-        """
         api_key = self.acoustid_api_input.text().strip()
         if not api_key:
             QMessageBox.warning(
@@ -479,19 +176,15 @@ class AudioRenamerGUI(QMainWindow):
         self.log_message("Testing AcoustID API key...")
         self.setCursor(Qt.WaitCursor)
         try:
-            # We send an invalid fingerprint on purpose. A successful response
-            # for a valid key is an error complaining about the fingerprint.
             acoustid.lookup(api_key, "this-is-an-invalid-fingerprint", 1)
-            # This part should not be reached, but if it does, it's not a failure.
-            self.log_message("✓ AcoustID API seems OK (unexpected success).")
+            self.log_message("AcoustID API seems OK (unexpected success).")
             QMessageBox.information(
                 self, "Success", "AcoustID API key appears to be valid."
             )
         except acoustid.WebServiceError as e:
-            # This is the expected outcome for a valid key.
             if "invalid fingerprint" in e.message:
                 self.log_message(
-                    f"✓ AcoustID API OK. Received expected error: {e.message}"
+                    f"AcoustID API OK. Received expected error: {e.message}"
                 )
                 QMessageBox.information(
                     self,
@@ -499,21 +192,17 @@ class AudioRenamerGUI(QMainWindow):
                     f"Success! The API key is valid.\n(Received expected error: {e.message})",
                 )
             else:
-                # Any other web service error is a real problem (e.g., invalid key).
-                self.log_message(f"✗ AcoustID API Error: {e.message}")
+                self.log_message(f"AcoustID API Error: {e.message}")
                 QMessageBox.critical(
                     self, "API Error", f"AcoustID API check failed:\n{e.message}"
                 )
         except Exception as e:
-            # Catches network errors etc.
-            self.log_message(f"✗ AcoustID connection failed: {e}")
+            self.log_message(f"AcoustID connection failed: {e}")
             QMessageBox.critical(
                 self, "Connection Error", f"Could not connect to AcoustID service:\n{e}"
             )
         finally:
             self.unsetCursor()
-
-    # --- END ENHANCEMENT ---
 
     def browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder")
@@ -717,24 +406,25 @@ class AudioRenamerGUI(QMainWindow):
             return False
         try:
             musicbrainzngs.set_useragent(app, ver, mail)
-            self.log_message("✓ MusicBrainz user-agent configured.")
+            self.log_message("MusicBrainz user-agent configured.")
             return True
         except Exception as e:
-            self.log_message(f"✗ Failed to set MusicBrainz agent: {e}")
+            self.log_message(f"Failed to set MusicBrainz agent: {e}")
             QMessageBox.critical(self, "Error", str(e))
             return False
 
     def load_settings(self):
-        s = QSettings(DEFAULT_APP_NAME, "Settings")
+        from PyQt5.QtCore import QSettings
+        s = QSettings(__app_name__, "Settings")
         self.acoustid_api_input.setText(s.value("acoustid_key", "", type=str))
         self.mb_app_name_input.setText(
-            s.value("mb_app_name", DEFAULT_APP_NAME, type=str)
+            s.value("mb_app_name", __app_name__, type=str)
         )
         self.mb_app_version_input.setText(
-            s.value("mb_app_version", DEFAULT_APP_VERSION, type=str)
+            s.value("mb_app_version", __version__, type=str)
         )
         self.mb_contact_email_input.setText(
-            s.value("mb_contact_email", DEFAULT_CONTACT_EMAIL, type=str)
+            s.value("mb_contact_email", "your_email@example.com", type=str)
         )
         self.enable_acoustid_checkbox.setChecked(
             s.value("enable_acoustid", True, type=bool)
@@ -753,7 +443,8 @@ class AudioRenamerGUI(QMainWindow):
             self.log_message("WARNING: update your contact email for MusicBrainz!")
 
     def save_settings(self):
-        s = QSettings(DEFAULT_APP_NAME, "Settings")
+        from PyQt5.QtCore import QSettings
+        s = QSettings(__app_name__, "Settings")
         s.setValue("acoustid_key", self.acoustid_api_input.text().strip())
         s.setValue("mb_app_name", self.mb_app_name_input.text().strip())
         s.setValue("mb_app_version", self.mb_app_version_input.text().strip())
@@ -768,11 +459,3 @@ class AudioRenamerGUI(QMainWindow):
     def closeEvent(self, event):
         self.save_settings()
         super().closeEvent(event)
-
-
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    app.setStyle("Fusion")
-    main_window = AudioRenamerGUI()
-    main_window.show()
-    sys.exit(app.exec_())

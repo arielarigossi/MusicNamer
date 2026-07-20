@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "musicnamer"
+version = "2.2"
+description = "Batch rename music files using audio metadata"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+dependencies = [
+    "PyQt5>=5.15.0",
+    "pyacoustid>=1.1.0",
+    "musicbrainzngs>=0.7.1",
+    "tinytag>=1.10.0",
+    "guessit>=3.8.0",
+]
+
+[project.scripts]
+musicnamer = "musicnamer.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["musicnamer*"]

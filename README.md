@@ -13,19 +13,31 @@ A desktop application for batch renaming audio files using music fingerprinting 
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.9+
 - [fpcalc](https://acoustid.org/chromaprint) (for AcoustID fingerprinting)
 
 ## Installation
 
 ```bash
-pip install -r requirements.txt
+pip install .
+```
+
+Or for development:
+
+```bash
+pip install -e .
 ```
 
 ## Usage
 
 ```bash
-python musicnamer.py
+musicnamer
+```
+
+Or as a module:
+
+```bash
+python -m musicnamer
 ```
 
 1. Browse for a folder containing audio files
@@ -34,6 +46,18 @@ python musicnamer.py
 4. Click **Get Metadata** to lookup artist/title information
 5. Edit any fields manually if needed
 6. Select files and click **Rename Files**
+
+## Project Structure
+
+```
+musicnamer/
+    __init__.py      # Package metadata
+    __main__.py      # Entry point
+    fingerprinter.py # MusicBrainz fingerprinting
+    helpers.py       # Filename utilities
+    workers.py       # Background threads
+    gui.py           # PyQt5 GUI
+```
 
 ## Supported Formats
 
