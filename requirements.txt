@@ -1,0 +1,5 @@
+acoustid
+guessit
+musicbrainzngs
+PyQt5
+tinytag
